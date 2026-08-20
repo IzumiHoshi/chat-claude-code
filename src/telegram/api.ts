@@ -21,6 +21,7 @@ import type {
   SendMessageArgs,
   SendFileArgs,
 } from './types.js';
+import { TelegramRateLimiter } from './rate-limit.js';
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 
@@ -46,6 +47,8 @@ export class TelegramApi {
   private readonly baseUrl: string;
   /** Current allowed offset for getUpdates; cleared on transient errors. */
   private offset: number | null = null;
+  /** Pre-shape send traffic to stay under Telegram's published limits. */
+  private readonly rateLimiter = new TelegramRateLimiter();
 
   constructor(token: string) {
     if (!token || !/^\d+:[A-Za-z0-9_-]{20,}$/.test(token)) {
@@ -60,9 +63,20 @@ export class TelegramApi {
   private async call<T>(
     method: string,
     formFields: Record<string, string> = {},
+    chatIdForLimiter?: string | number,
   ): Promise<T> {
     let attempt = 0;
     while (true) {
+      // Throttle send traffic before issuing the request. Reads are not
+      // throttled (getUpdates / getMe / getFile / answerCallback).
+      if (chatIdForLimiter !== undefined) {
+        try {
+          await this.rateLimiter.acquire(chatIdForLimiter);
+        } catch (err) {
+          // Aborted while waiting — bubble up.
+          throw err;
+        }
+      }
       const body = new URLSearchParams(formFields);
       const res = await fetch(`${this.baseUrl}/${method}`, {
         method: 'POST',
@@ -91,6 +105,9 @@ export class TelegramApi {
           );
         }
         const wait = parsed.parameters.retry_after * 1000;
+        if (chatIdForLimiter !== undefined) {
+          this.rateLimiter.applyServerBackoff(chatIdForLimiter, wait);
+        }
         logger.warn(`Telegram ${method} rate-limited, waiting ${wait}ms`, {
           attempt: attempt + 1,
         });
@@ -179,7 +196,7 @@ export class TelegramApi {
     }
     if (args.reply_markup) fields.reply_markup = JSON.stringify(args.reply_markup);
     if (args.disable_notification) fields.disable_notification = 'true';
-    return this.call<{ message_id: number }>('sendMessage', fields);
+    return this.call<{ message_id: number }>('sendMessage', fields, args.chat_id);
   }
 
   /** Answer an inline-keyboard callback (dismiss alert button). */
@@ -193,6 +210,8 @@ export class TelegramApi {
       show_alert: showAlert ? 'true' : 'false',
     };
     if (text) fields.text = text;
+    // answerCallbackQuery has its own higher rate limit (one per
+    // callback), so we bypass the limiter.
     return this.call<boolean>('answerCallbackQuery', fields);
   }
 
@@ -234,6 +253,11 @@ export class TelegramApi {
     });
     const parsed = (await res.json()) as TelegramApiResponse<{ message_id: number }>;
     if (!parsed.ok || !parsed.result) {
+      // Rate-limited mid-flight — apply server-told cooldown and let the
+      // caller decide to retry or surface the error.
+      if (parsed.parameters?.retry_after !== undefined) {
+        this.rateLimiter.applyServerBackoff(chatId, parsed.parameters.retry_after * 1000);
+      }
       throw new Error(
         `Telegram ${method.name} failed: ${parsed.description ?? 'unknown'} (code ${parsed.error_code ?? '?'})`,
       );
