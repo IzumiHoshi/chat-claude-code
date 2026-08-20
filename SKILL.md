@@ -1,6 +1,6 @@
 ---
 name: wechat-claude-code
-description: 微信消息桥接 - 在微信中与 Claude Code 聊天。支持文字对话、图片识别、实时进度推送、斜杠命令。
+description: 微信 / Telegram 消息桥接 - 在微信或 Telegram 中与 Claude Code 聊天。支持文字对话、图片识别、实时进度推送、斜杠命令。
 ---
 
 # WeChat Claude Code Bridge
@@ -33,7 +33,7 @@ cd ~/.claude/skills/wechat-claude-code && npm install
 
 ## 触发场景
 
-用户提到"微信桥接"、"微信聊天"、"wechat bridge"、"连接微信"、"微信状态"、"停止微信"等与微信桥接相关的话题时触发。
+用户提到"微信桥接"、"微信聊天"、"wechat bridge"、"telegram 桥接"、"telegram 聊天"、"连接微信"、"连接 telegram"、"微信状态"、"停止微信"、"停止 telegram"等与微信/Telegram 桥接相关的话题时触发。
 
 ## 触发后的执行流程
 

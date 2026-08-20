@@ -23,6 +23,7 @@
 | **电脑手机体验一致** | 手机端和电脑端 Claude Code 行为完全相同——同样的编排逻辑、同样的输出效果。不是两个割裂的 AI。 |
 | **文件双向收发** | 发图片、Word、PDF 给 Claude 分析；Claude 生成的文件也会直接推送到微信，不用回到电脑前查看。 |
 | **超时安抚** | 任务超过 5 分钟没响应？它会自动发一条消息告诉你还在干，不会让你对着空白聊天框干等。 |
+| **多平台并行** | WeChat + Telegram 同时在线互不干扰；每个平台有独立的会话、白名单和消息循环。 |
 
 ## 快速安装
 
@@ -50,7 +51,7 @@ cd ~/.claude/skills/wechat-claude-code
 npm run setup
 ```
 
-弹出二维码，用微信扫码。
+弹出二维码，用微信扫码。可选:在同一向导里继续配置 Telegram Bot Token。
 
 ### 2. 启动服务
 
@@ -62,7 +63,33 @@ macOS 下自动注册 launchd，开机自启、崩溃自动重启。
 
 ### 3. 开始聊天
 
-打开微信，给你新出现的那个"好友"发条消息试试。
+打开微信，给你新出现的那个"好友"发条消息试试。Telegram 用户直接给机器人发 `/help` 即可。
+
+### 启用 Telegram（可选）
+
+设置环境变量后,daemon 会同时启用 Telegram 适配器,每个 chat_id 独立会话:
+
+```bash
+# Linux/macOS
+export TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
+export TELEGRAM_ALLOWED_USERS="111111111,222222222"   # 可选,逗号分隔 numeric user id
+
+# Windows PowerShell
+$env:TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
+$env:TELEGRAM_ALLOWED_USERS="111111111,222222222"
+```
+
+`npm run setup` 过程中也会询问是否一并写入 `~/.wechat-claude-code/.env`。
+
+| 能力 | 说明 |
+|------|------|
+| 文字 | 与微信相同,支持 Markdown 段落拆分 |
+| 图片 | 单图最大 10 MB,Telegram 自动选 sendPhoto / sendAnimation |
+| 文档 | 任意类型作为 sendDocument 推送 |
+| 语音/视频/sticker/GIF | 通过对应的 sendVoice / sendVideo / sendSticker / sendAnimation 端点 |
+| 互动按钮 | adapter 暴露 `sendChoice()`,命令处理可改为 inline keyboard |
+
+启动时禁用任一平台:`DISABLE_WECHAT=1` 或 `DISABLE_TELEGRAM=1`。
 
 ### 管理服务
 
@@ -96,10 +123,12 @@ npm run daemon -- logs     # 查看日志
 ## 工作原理
 
 ```
-微信（手机） ←→ ilink Bot API ←→ Node.js 守护进程 ←→ Claude Code CLI（本地）
+微信（手机） ←→ ilink Bot API ←┐
+                                ├→ Node.js 守护进程 ←→ Claude Code CLI（本地）
+Telegram      ←→ Bot API     ←┘
 ```
 
-守护进程通过长轮询监听微信消息，转发给本地 `claude` CLI 处理，回复实时流式推送回微信。全程跑在你自己电脑上。
+守护进程通过长轮询监听微信和 Telegram 消息，转发给本地 `claude` CLI 处理，回复实时流式推送回对应平台。全程跑在你自己电脑上。`src/core/` 是平台无关的消息循环,`src/wechat/` 与 `src/telegram/` 是各自的适配器。
 
 ## 后续计划
 
