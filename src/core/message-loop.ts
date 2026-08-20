@@ -19,6 +19,11 @@ import {
   savePendingQueue,
   type PendingItem,
 } from '../pending-queue.js';
+import {
+  decodeChoicePayload,
+  encodeChoicePayload,
+  newChoiceToken,
+} from './choice-payload.js';
 import type {
   AdapterEvent,
   InboundAttachment,
@@ -260,6 +265,26 @@ async function handleMessage(
     const result: CommandResult = routeCommand(ctx);
 
     if (result.handled && result.reply) {
+      if (result.choice && adapter.sendChoice) {
+        // Render the prompt with inline buttons; the adapter encodes
+        // payloads with a per-card token so old buttons can't fire on
+        // newer cards. Adapters without sendChoice (e.g. WeChat) fall
+        // back to the plain text reply we already wrote.
+        const token = newChoiceToken();
+        const buttons = result.choice.options.map((opt) => ({
+          label: opt.label,
+          callbackData: encodeChoicePayload(token, opt.value),
+        }));
+        try {
+          await adapter.sendChoice(msg.replyTarget, result.choice.prompt, buttons);
+        } catch (err) {
+          // If the adapter's sendChoice failed, still try to deliver
+          // the text reply so the user sees something.
+          await adapter.sendText(msg.replyTarget, result.reply).catch(() => {});
+          throw err;
+        }
+        return;
+      }
       await adapter.sendText(msg.replyTarget, result.reply);
       return;
     }
@@ -570,21 +595,56 @@ export function handleAdapterEvent(
   config: ReturnType<typeof loadConfig>,
 ): void {
   if (event.kind === 'callback' && event.callback) {
-    if (adapter.answerCallback) {
-      adapter
-        .answerCallback({
-          callbackId: event.callback.callbackId,
-          text: event.callback.payload.startsWith('cmd:')
-            ? '收到'
-            : '已选择',
-          dismissAlert: true,
-        })
-        .catch((err: unknown) => {
-          logger.warn('answerCallback failed', {
-            error: err instanceof Error ? err.message : String(err),
-          });
+    const cb = event.callback;
+    const decoded = decodeChoicePayload(cb.payload);
+
+    // Always ack the tap so the inline alert popup dismisses — even
+    // when we can't route the value (expired / unknown card).
+    const ack = adapter.answerCallback;
+    if (ack) {
+      ack({
+        callbackId: cb.callbackId,
+        text: decoded ? '收到' : '已忽略',
+        dismissAlert: true,
+      }).catch((err: unknown) => {
+        logger.warn('answerCallback failed', {
+          error: err instanceof Error ? err.message : String(err),
         });
+      });
     }
+
+    if (!decoded) {
+      logger.warn('Unknown callback payload, dropped', {
+        platform: adapter.platformName,
+        payloadPrefix: cb.payload.slice(0, 16),
+      });
+      return;
+    }
+
+    // Re-dispatch the chosen value as a synthetic slash command. The
+    // session key matches the regular inbound path for the same chat so
+    // /stop, /clear, and the active controller map are shared. The
+    // synthetic message goes through the same queue + drain path as a
+    // real inbound message.
+    const synthetic: InboundMessage = {
+      platform: adapter.platformName,
+      sessionKey: `${adapter.platformName}:${cb.chatId}`,
+      senderId: cb.senderId,
+      replyTarget: cb.chatId,
+      text: `/${decoded.value}`,
+      updateId: Number(cb.callbackId.split(':').pop() ?? `${Date.now()}`),
+    };
+    const queue = handles.queues.get(synthetic.sessionKey) ?? [];
+    queue.push(synthetic);
+    handles.queues.set(synthetic.sessionKey, queue);
+    drainQueue(synthetic.sessionKey, adapter, handles, sessionStore, config).catch(
+      (err: unknown) => {
+        logger.error('drainQueue (callback) failed', {
+          sessionKey: synthetic.sessionKey,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      },
+    );
     return;
   }
   if (event.kind === 'message' && event.message) {

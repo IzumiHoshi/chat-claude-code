@@ -105,7 +105,7 @@ test('mapTelegramUpdateToEvent: text message → InboundMessage with correct ses
   };
   const ev = mapTelegramUpdateToEvent(update, 'bot-abc');
   assert.ok(ev && ev.kind === 'message' && ev.message);
-  assert.equal(ev.message.sessionKey, 'telegram:bot-abc:999');
+  assert.equal(ev.message.sessionKey, 'telegram:999');
   assert.equal(ev.message.text, '/help');
   assert.equal(ev.message.senderId, '42');
   assert.equal(ev.message.replyTarget, '999');

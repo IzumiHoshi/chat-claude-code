@@ -151,7 +151,7 @@ export class TelegramAdapter implements PlatformAdapter {
  */
 export function mapTelegramUpdateToEvent(
   update: TelegramUpdate,
-  botId: string,
+  _botId: string,
 ): AdapterEvent | null {
   if (update.callback_query) {
     const cb = update.callback_query;
@@ -170,7 +170,7 @@ export function mapTelegramUpdateToEvent(
   if (!msg || !msg.chat || !msg.from) return null;
   const chatId = String(msg.chat.id);
   const senderId = String(msg.from.id);
-  const sessionKey = `telegram:${botId}:${chatId}`;
+  const sessionKey = `telegram:${chatId}`;
   const text = msg.text ?? msg.caption ?? '';
   const attachment = resolveAttachment(msg);
   const out: InboundMessage = {

@@ -2,6 +2,7 @@ import type { CommandContext, CommandResult } from './router.js';
 import { scanAllSkills, formatSkillList, findSkill, type SkillInfo } from '../claude/skill-scanner.js';
 import { loadConfig, saveConfig } from '../config.js';
 import { DEFAULT_WORKING_DIR } from '../constants.js';
+import { routeCommand, type ChoiceOption } from './router.js';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { resolve, basename, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -73,7 +74,19 @@ export function handleCwd(ctx: CommandContext, args: string): CommandResult {
 
 export function handleModel(ctx: CommandContext, args: string): CommandResult {
   if (!args) {
-    return { reply: '用法: /model <模型名称>\n例: /model claude-sonnet-4-6', handled: true };
+    // Render the common model list as inline buttons so the user can
+    // pick one with a single tap on Telegram (WeChat falls back to the
+    // text reply because it has no inline-keyboard UI).
+    const prompt =
+      '用法: /model <模型名称>\n例: /model claude-sonnet-4-6\n\n' +
+      '可选模型 (点击切换):';
+    const options: import('./router.js').ChoiceOption[] = [
+      { label: 'Sonnet 4.6', value: 'model claude-sonnet-4-6' },
+      { label: 'Sonnet 4.5', value: 'model claude-sonnet-4-5' },
+      { label: 'Opus 4.7', value: 'model claude-opus-4-7' },
+      { label: 'Haiku 4.5', value: 'model claude-haiku-4-5' },
+    ];
+    return { reply: prompt, handled: true, choice: { prompt, options } };
   }
   ctx.updateSession({ model: args });
   return { reply: `✅ 模型已切换为: ${args}`, handled: true };
@@ -101,11 +114,20 @@ export function handleSkills(args: string): CommandResult {
 
   const showFull = args.trim().toLowerCase() === 'full';
   if (showFull) {
-    const lines = skills.map(s => `/${s.name}\n   ${s.description}`);
+    const lines = skills.map((s) => `/${s.name}\n   ${s.description}`);
     return { reply: `📋 已安装的 Skill (${skills.length}):\n\n${lines.join('\n\n')}`, handled: true };
   }
-  const lines = skills.map(s => `/${s.name}`);
-  return { reply: `📋 已安装的 Skill (${skills.length}):\n\n${lines.join('\n')}\n\n使用 /skills full 查看完整描述`, handled: true };
+  const lines = skills.map((s) => `/${s.name}`);
+
+  // Render as inline buttons so a tap on Telegram fires the skill
+  // directly. WeChat falls back to the text list since it has no
+  // inline-keyboard UI.
+  const prompt = `📋 已安装的 Skill (${skills.length})\n\n点击触发,或输入 /skills full 查看完整描述`;
+  const options: import('./router.js').ChoiceOption[] = skills.map((s) => ({
+    label: `/${s.name}`,
+    value: `skill ${s.name}`,
+  }));
+  return { reply: lines.join('\n'), handled: true, choice: { prompt, options } };
 }
 
 const MAX_HISTORY_LIMIT = 100;
@@ -230,4 +252,21 @@ export function handleUnknown(cmd: string, args: string): CommandResult {
     handled: true,
     reply: `未找到 skill: ${cmd}\n输入 /skills 查看可用列表`,
   };
+}
+
+/**
+ * Handle a button-tap chosen value that was re-dispatched as a command.
+ * Used by both inline-keyboard taps (Telegram) and any future UI that
+ * produces the same `value` strings. Today the values follow the form
+ *   `model <name>`  or  `skill <name>`
+ * which map directly onto existing slash commands — so we just route
+ * through the same router.
+ */
+export function handleChoiceValue(ctx: CommandContext, value: string): CommandResult {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('/')) {
+    // Treat unknown values as a free-form slash command.
+    return routeCommand({ ...ctx, text: `/${trimmed}` });
+  }
+  return routeCommand({ ...ctx, text: trimmed });
 }
