@@ -12,11 +12,24 @@ export interface CommandContext {
   text: string;
 }
 
+export interface ChoiceOption {
+  label: string;
+  /** Opaque value returned to the command handler when this option is chosen. */
+  value: string;
+}
+
 export interface CommandResult {
   reply?: string;
   handled: boolean;
   claudePrompt?: string;
   sendFile?: string; // Absolute path to a file to send to the user
+  /**
+   * When set, the adapter renders an inline-keyboard message instead of
+   * (or in addition to) plain text. The chosen value is re-dispatched
+   * as a slash command (`/<value>`) so handlers don't need a separate
+   * button-tap codepath.
+   */
+  choice?: { prompt: string; options: ChoiceOption[] };
 }
 
 /**
