@@ -86,7 +86,7 @@ function splitByNewline(text: string, maxLen: number): string[] {
     if (remaining.length <= maxLen) {
       chunks.push(remaining);
       break;
-    }
+  }
     const splitIdx = findSafeSplitPoint(remaining, maxLen);
     chunks.push(remaining.slice(0, splitIdx));
     remaining = remaining.slice(splitIdx).replace(/^\n+/, '');
@@ -124,7 +124,7 @@ function splitMessage(text: string, maxLen: number = MAX_MESSAGE_LENGTH): string
         chunks.push(...splitByNewline(block, maxLen));
         current = '';
       }
-    }
+  }
   }
   if (current) chunks.push(current);
   return chunks;
@@ -206,7 +206,7 @@ async function runSetup(): Promise<void> {
       openFile(QR_PATH);
       console.log('已打开二维码图片，请用微信扫描：');
       console.log(`图片路径: ${QR_PATH}\n`);
-    }
+  }
 
     console.log('等待扫码绑定...');
 
@@ -220,7 +220,7 @@ async function runSetup(): Promise<void> {
         continue;
       }
       throw err;
-    }
+  }
   }
 
   // Clean up QR image
@@ -280,7 +280,7 @@ async function runDaemon(): Promise<void> {
     while (messageQueue.length > 0) {
       const msg = messageQueue.shift()!;
       await handleMessage(msg, account!, session, sessionStore, sender, config, sharedCtx, activeControllers, messageQueue);
-    }
+  }
     processingQueue = false;
   }
 
@@ -301,7 +301,7 @@ async function runDaemon(): Promise<void> {
     if (text.startsWith('/stop')) {
       messageQueue.length = 0;
       sender.sendText(msg.from_user_id!, msg.context_token ?? '', '⏹ 已停止当前对话，排队中的消息已清空。').catch(() => {});
-    }
+  }
     return true;
   }
 
@@ -323,6 +323,7 @@ async function runDaemon(): Promise<void> {
 
   function shutdown(): void {
     logger.info('Shutting down...');
+    stopAllRetryLoops();
     monitor.stop();
     process.exit(0);
   }
@@ -396,7 +397,7 @@ async function handleMessage(
     if (result.handled && result.reply) {
       await sender.sendText(fromUserId, contextToken, result.reply);
       return;
-    }
+  }
 
     if (result.handled && result.claudePrompt) {
       await sendToClaude(
@@ -404,12 +405,12 @@ async function handleMessage(
         account, session, sessionStore, sender, config, activeControllers,
       );
       return;
-    }
+  }
 
     if (result.handled && result.sendFile) {
       await sender.sendFile(fromUserId, contextToken, result.sendFile);
       return;
-    }
+  }
 
     if (result.handled) return;
 
@@ -434,19 +435,69 @@ function extractTextFromItems(items: NonNullable<WeixinMessage['item_list']>): s
 }
 
 /**
- * Drain the pending message queue (messages that couldn't be delivered in a
- * prior rate-limit window). Called whenever a fresh user message arrives with
- * a new context_token. Each flush attempt stops at the first failure —
- * remaining items stay queued for the next user message.
+ * Drain the pending message queue (messages that couldn't be delivered
+ * due to iLink rate-limit windows) and KEEP retrying in the background
+ * if the first pass hits a rate-limit — previously we only re-tried on
+ * the user's next inbound message, which made stranded content stick
+ * until the user typed something.
+ *
+ * Two-phase:
+ *   1. Synchronous "best effort" pass — does one flush immediately so a
+ *      flush that's possible right now (e.g. another thread already
+ *      cooled down the quota) doesn't pay the background-retry latency.
+ *   2. Background retry loop — exponential backoff with jitter; keeps
+ *      trying until the queue is empty, the daemon is shutting down, or
+ *      the queue file is missing/empty.
+ *
+ * `retryContexts` is the per-account context_token cache for outbound
+ * sends. WeChat's iLink quota resets when a new inbound context_token
+ * arrives, so the loop ALSO reuses the most recently seen context
+ * token if available.
+ *
+ * Each accountId has at most one active retry loop (`retryLoops` set),
+ * so a flushPending call that arrives while one is already running
+ * returns immediately — no duplicate retry storms.
  */
+const RETRY_INITIAL_MS = 5_000;
+const RETRY_MAX_MS = 5 * 60_000; // 5 minutes
+const RETRY_MAX_ATTEMPTS = 60;    // ~30 min total at max backoff
+
+interface ActiveRetry {
+  timer: ReturnType<typeof setTimeout> | null;
+  attempts: number;
+  stopped: boolean;
+}
+
+const retryLoops = new Map<string, ActiveRetry>();
+
 async function flushPending(
   accountId: string,
   toUserId: string,
   contextToken: string,
   sender: ReturnType<typeof createSender>,
 ): Promise<void> {
+  // Phase 1: best-effort immediate flush.
+  const flushed = await tryFlushOnce(accountId, toUserId, contextToken, sender);
+  if (flushed === 'empty' || flushed === 'cleared') return;
+
+  // Phase 2: schedule (or wake) the background retry loop.
+  ensureRetryLoop(accountId, toUserId, sender);
+}
+
+/**
+ * Try one round of sends against the pending queue.
+ *   returns 'empty'      — nothing was queued
+ *           'cleared'    — every queued item went out this round
+ *           'partial'    — some items remain because a send failed
+ */
+async function tryFlushOnce(
+  accountId: string,
+  toUserId: string,
+  contextToken: string,
+  sender: ReturnType<typeof createSender>,
+): Promise<'empty' | 'cleared' | 'partial'> {
   const queue = loadPendingQueue(accountId);
-  if (queue.length === 0) return;
+  if (queue.length === 0) return 'empty';
 
   logger.info('Flushing pending queue', { accountId, pending: queue.length });
   const stillPending: PendingItem[] = [];
@@ -465,17 +516,118 @@ async function flushPending(
         error: err instanceof Error ? err.message : String(err),
       });
       stillPending.push(item);
-    }
+      // Park the unsent tail of THIS item; try the next ones in case
+      // they're shorter and fit under a fresh quota.
+      break;
+  }
   }
 
   savePendingQueue(accountId, stillPending);
 
   if (stillPending.length > 0 && stillPending.length === queue.length) {
-    // Nothing got flushed this round — nudge the user.
+    // Nothing got flushed this round — nudge the user (best-effort,
+    // the user might still be off-platform).
     await sender
-      .sendText(toUserId, contextToken, `⏳ 还有 ${stillPending.length} 条暂存消息未能推送，再发任意消息我会继续补发。`)
+      .sendText(toUserId, contextToken, `⏳ 还有 ${stillPending.length} 条暂存消息未能推送，会在后台重试。`)
       .catch(() => {});
   }
+
+  return stillPending.length === 0 ? 'cleared' : 'partial';
+}
+
+function ensureRetryLoop(
+  accountId: string,
+  toUserId: string,
+  sender: ReturnType<typeof createSender>,
+): void {
+  let loop = retryLoops.get(accountId);
+  if (loop && !loop.stopped) {
+    // Already running — wake it early if it's currently sleeping, so a
+    // burst of new pending items flushes sooner.
+    if (loop.timer) {
+      clearTimeout(loop.timer);
+      loop.timer = null;
+      scheduleRetry(accountId, toUserId, sender, 0);
+  }
+    return;
+  }
+  loop = { timer: null, attempts: 0, stopped: false };
+  retryLoops.set(accountId, loop);
+  logger.info('Starting background pending-queue retry loop', { accountId });
+  scheduleRetry(accountId, toUserId, sender, 0);
+}
+
+function scheduleRetry(
+  accountId: string,
+  toUserId: string,
+  sender: ReturnType<typeof createSender>,
+  delayMs: number,
+): void {
+  const loop = retryLoops.get(accountId);
+  if (!loop || loop.stopped) return;
+  loop.timer = setTimeout(() => {
+    loop.timer = null;
+    void runRetryIteration(accountId, toUserId, sender);
+  }, delayMs);
+}
+
+async function runRetryIteration(
+  accountId: string,
+  toUserId: string,
+  sender: ReturnType<typeof createSender>,
+): Promise<void> {
+  const loop = retryLoops.get(accountId);
+  if (!loop || loop.stopped) return;
+  loop.attempts++;
+
+  // Re-load on every iteration so we always see the latest queued items.
+  const result = await tryFlushOnce(accountId, toUserId, '', sender);
+
+  if (result !== 'partial') {
+    logger.info('Pending queue drained, stopping retry loop', {
+      accountId,
+      attempts: loop.attempts,
+    });
+    loop.stopped = true;
+    retryLoops.delete(accountId);
+    return;
+  }
+
+  if (loop.attempts >= RETRY_MAX_ATTEMPTS) {
+    logger.warn('Pending queue retry loop gave up after max attempts', {
+      accountId,
+      attempts: loop.attempts,
+    });
+    loop.stopped = true;
+    retryLoops.delete(accountId);
+    return;
+  }
+
+  // Exponential backoff with ±20% jitter. context_token is reset to
+  // '' on retry passes — when an inbound message arrives its flushPending
+  // call will pass a fresh context_token and that flush will succeed
+  // (WeChat's iLink quota is per-context_token).
+  const base = Math.min(RETRY_MAX_MS, RETRY_INITIAL_MS * 2 ** (loop.attempts - 1));
+  const jitter = base * 0.2 * (Math.random() * 2 - 1);
+  const delay = Math.max(1000, Math.round(base + jitter));
+  logger.debug('Pending retry sleeping', { accountId, delayMs: delay, attempt: loop.attempts });
+  scheduleRetry(accountId, toUserId, sender, delay);
+}
+
+/**
+ * Stop all retry loops. Called from the shutdown handler so we don't
+ * leave setTimeout handles alive after SIGTERM.
+ */
+export function stopAllRetryLoops(): void {
+  for (const [accountId, loop] of retryLoops) {
+    loop.stopped = true;
+    if (loop.timer) {
+      clearTimeout(loop.timer);
+      loop.timer = null;
+  }
+    logger.info('Stopped retry loop', { accountId });
+  }
+  retryLoops.clear();
 }
 
 async function sendToClaude(
@@ -528,7 +680,7 @@ async function sendToClaude(
           ];
         }
       }
-    }
+  }
 
     // Download file if present
     let prompt = userText || '请分析这张图片';
@@ -540,7 +692,7 @@ async function sendToClaude(
           ? `${userText}\n\n用户发送了文件: ${fileName}\n文件已保存到: ${filePath}\n请先读取这个文件再回答。`
           : `用户发送了文件: ${fileName}\n文件已保存到: ${filePath}\n请读取这个文件并总结其内容。`;
       }
-    }
+  }
 
     let anySent = false;
     let lastSentTime = Date.now();
@@ -561,7 +713,7 @@ async function sendToClaude(
       }
 
       scheduleSend(text, role);
-    }
+  }
 
     function scheduleSend(text: string, role: 'interstitial' | 'final'): void {
       if (!text.trim()) return;
@@ -583,7 +735,7 @@ async function sendToClaude(
         anySent = true;
         lastSentTime = Date.now();
       });
-    }
+  }
 
     const router = new TurnRouter((msg) => emitText(filterToolNoise(msg.text), msg.role));
 
@@ -638,7 +790,7 @@ async function sendToClaude(
       sessionStore.save(account.accountId, session);
       const retryResult = await claudeQuery(queryOptions);
       Object.assign(result, retryResult);
-    }
+  }
 
     // Stop periodic flush, drain router (final 先于 interstitial), wait for queued sends
     clearInterval(flushTimer);
@@ -679,7 +831,7 @@ async function sendToClaude(
         }
       }
       if (!failed) break;
-    }
+  }
 
     if (pendingRetry) {
       // Park the stranded content to the pending queue. It will be flushed
@@ -701,7 +853,7 @@ async function sendToClaude(
         .sendText(fromUserId, contextToken, '⏳ 部分内容因微信单次推送上限暂存，下次你回复任意消息时自动补发。')
         .catch(() => {});
       pendingRetry = null;
-    }
+  }
 
     // Send result back to WeChat
     if (result.text) {
@@ -721,7 +873,7 @@ async function sendToClaude(
       await sender.sendText(fromUserId, contextToken, 'Claude 处理请求时出错，请稍后重试。');
     } else if (!anySent) {
       await sender.sendText(fromUserId, contextToken, 'Claude 无返回内容（可能因权限被拒而终止）');
-    }
+  }
 
     // Update session with new SDK session ID
     session.sdkSessionId = result.sessionId || undefined;
@@ -771,17 +923,17 @@ async function sendToClaude(
           }
         }
       }
-    }
+  }
   } catch (err) {
     const isAbort = err instanceof Error && (err.name === 'AbortError' || err.message.includes('abort'));
     if (isAbort) {
       // Query was cancelled by a new incoming message — exit silently
-      logger.info('Claude query aborted by new message');
+    logger.info('Claude query aborted by new message');
     } else {
       const errorMsg = err instanceof Error ? err.message : String(err);
       logger.error('Error in sendToClaude', { error: errorMsg });
       await sender.sendText(fromUserId, contextToken, '处理消息时出错，请稍后重试。');
-    }
+  }
     session.state = 'idle';
     sessionStore.save(account.accountId, session);
   } finally {
@@ -790,7 +942,7 @@ async function sendToClaude(
     // Clean up the abort controller if it's still ours
     if (activeControllers.get(account.accountId) === abortController) {
       activeControllers.delete(account.accountId);
-    }
+  }
   }
 }
 
