@@ -17,6 +17,7 @@ import {
   createLoopHandles,
   handleAdapterEvent,
   splitMessage,
+  stopAllRetryLoops,
 } from './core/message-loop.js';
 import type { PlatformAdapter } from './core/types.js';
 
@@ -194,10 +195,11 @@ async function runDaemon(): Promise<void> {
 
   // -- Graceful shutdown --
   function shutdown(): void {
-    logger.info('Shutting down...');
-    Promise.allSettled(adapters.map((a) => a.stop()))
-      .finally(() => process.exit(0));
-  }
+      logger.info('Shutting down...');
+      stopAllRetryLoops();
+      Promise.allSettled(adapters.map((a) => a.stop()))
+        .finally(() => process.exit(0));
+    }
 
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

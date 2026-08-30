@@ -135,20 +135,62 @@ export function createLoopHandles(): LoopHandles {
 /**
  * Flush any stranded content from prior turns (rate-limit windows, etc.).
  * Best-effort: stops at the first send failure and parks the rest.
+ *
+ * Two-phase:
+ *   1. Synchronous "best effort" pass — does one flush immediately so a
+ *      flush that's possible right now (e.g. another thread already
+ *      cooled down the quota) doesn't pay the background-retry latency.
+ *   2. Background retry loop — exponential backoff with jitter; keeps
+ *      trying until the queue is empty, the daemon is shutting down, or
+ *      the loop hits RETRY_MAX_ATTEMPTS.
+ *
+ * Each sessionKey has at most one active retry loop (`retryLoops` map),
+ * so a flushPending call that arrives while one is already running
+ * returns immediately — no duplicate retry storms.
  */
+const RETRY_INITIAL_MS = 5_000;
+const RETRY_MAX_MS = 5 * 60_000; // 5 minutes
+const RETRY_MAX_ATTEMPTS = 60;   // ~30 min total at max backoff
+
+interface ActiveRetry {
+  timer: ReturnType<typeof setTimeout> | null;
+  attempts: number;
+  stopped: boolean;
+}
+
+const retryLoops = new Map<string, ActiveRetry>();
+
 async function flushPending(
   sessionKey: string,
   replyTarget: string,
   adapter: PlatformAdapter,
   handles: LoopHandles,
 ): Promise<void> {
+  const result = await tryFlushOnce(sessionKey, replyTarget, adapter, handles);
+  if (result === 'empty' || result === 'cleared') return;
+  ensureRetryLoop(sessionKey, replyTarget, adapter, handles);
+}
+
+/**
+ * Try one round of sends against the pending queue.
+ *   returns 'empty'      — nothing was queued
+ *           'cleared'    — every queued item went out this round
+ *           'partial'    — some items remain because a send failed
+ */
+async function tryFlushOnce(
+  sessionKey: string,
+  replyTarget: string,
+  adapter: PlatformAdapter,
+  handles: LoopHandles,
+): Promise<'empty' | 'cleared' | 'partial'> {
   const queue = handles.pending.get(sessionKey) ?? loadPendingQueue(sessionKey);
   if (queue.length === 0) {
     handles.pending.set(sessionKey, []);
-    return;
+    return 'empty';
   }
   logger.info('Flushing pending queue', { sessionKey, pending: queue.length });
   const stillPending: PendingItem[] = [];
+
   for (const item of queue) {
     try {
       const chunks = splitMessage(item.text);
@@ -158,19 +200,130 @@ async function flushPending(
     } catch (err) {
       logger.warn('Flush stopped, keeping remaining items queued', {
         sessionKey,
+        flushed: queue.length - stillPending.length - 1,
+        remaining: stillPending.length + 1,
         error: err instanceof Error ? err.message : String(err),
       });
       stillPending.push(item);
+      // Park the unsent tail of THIS item; try the next ones in case
+      // they're shorter and fit under a fresh quota.
       break;
     }
   }
+
   handles.pending.set(sessionKey, stillPending);
   savePendingQueue(sessionKey, stillPending);
+
   if (stillPending.length > 0 && stillPending.length === queue.length) {
+    // Nothing got flushed this round — nudge the user (best-effort,
+    // the user might still be off-platform).
     await adapter
-      .sendText(replyTarget, `⏳ 还有 ${stillPending.length} 条暂存消息未能推送，再发任意消息我会继续补发。`)
+      .sendText(
+        replyTarget,
+        `⏳ 还有 ${stillPending.length} 条暂存消息未能推送，会在后台重试。`,
+      )
       .catch(() => {});
   }
+
+  return stillPending.length === 0 ? 'cleared' : 'partial';
+}
+
+function ensureRetryLoop(
+  sessionKey: string,
+  replyTarget: string,
+  adapter: PlatformAdapter,
+  handles: LoopHandles,
+): void {
+  let loop = retryLoops.get(sessionKey);
+  if (loop && !loop.stopped) {
+    // Already running — wake it early if it's currently sleeping so a
+    // burst of new pending items flushes sooner.
+    if (loop.timer) {
+      clearTimeout(loop.timer);
+      loop.timer = null;
+      scheduleRetry(sessionKey, replyTarget, adapter, handles, 0);
+    }
+    return;
+  }
+  loop = { timer: null, attempts: 0, stopped: false };
+  retryLoops.set(sessionKey, loop);
+  logger.info('Starting background pending-queue retry loop', { sessionKey });
+  scheduleRetry(sessionKey, replyTarget, adapter, handles, 0);
+}
+
+function scheduleRetry(
+  sessionKey: string,
+  replyTarget: string,
+  adapter: PlatformAdapter,
+  handles: LoopHandles,
+  delayMs: number,
+): void {
+  const loop = retryLoops.get(sessionKey);
+  if (!loop || loop.stopped) return;
+  loop.timer = setTimeout(() => {
+    loop.timer = null;
+    void runRetryIteration(sessionKey, replyTarget, adapter, handles);
+  }, delayMs);
+}
+
+async function runRetryIteration(
+  sessionKey: string,
+  replyTarget: string,
+  adapter: PlatformAdapter,
+  handles: LoopHandles,
+): Promise<void> {
+  const loop = retryLoops.get(sessionKey);
+  if (!loop || loop.stopped) return;
+  loop.attempts++;
+
+  const result = await tryFlushOnce(sessionKey, replyTarget, adapter, handles);
+
+  if (result !== 'partial') {
+    logger.info('Pending queue drained, stopping retry loop', {
+      sessionKey,
+      attempts: loop.attempts,
+    });
+    loop.stopped = true;
+    retryLoops.delete(sessionKey);
+    return;
+  }
+
+  if (loop.attempts >= RETRY_MAX_ATTEMPTS) {
+    logger.warn('Pending queue retry loop gave up after max attempts', {
+      sessionKey,
+      attempts: loop.attempts,
+    });
+    loop.stopped = true;
+    retryLoops.delete(sessionKey);
+    return;
+  }
+
+  // Exponential backoff with ±20% jitter.
+  const base = Math.min(RETRY_MAX_MS, RETRY_INITIAL_MS * 2 ** (loop.attempts - 1));
+  const jitter = base * 0.2 * (Math.random() * 2 - 1);
+  const delay = Math.max(1000, Math.round(base + jitter));
+  logger.debug('Pending retry sleeping', {
+    sessionKey,
+    delayMs: delay,
+    attempt: loop.attempts,
+  });
+  scheduleRetry(sessionKey, replyTarget, adapter, handles, delay);
+}
+
+/**
+ * Stop all retry loops. Called from the shutdown handler so we don't
+ * leave setTimeout handles alive after SIGTERM.
+ */
+export function stopAllRetryLoops(): void {
+  for (const [sessionKey, loop] of retryLoops) {
+    loop.stopped = true;
+    if (loop.timer) {
+      clearTimeout(loop.timer);
+      loop.timer = null;
+    }
+    logger.info('Stopped retry loop', { sessionKey });
+  }
+  retryLoops.clear();
 }
 
 /**
